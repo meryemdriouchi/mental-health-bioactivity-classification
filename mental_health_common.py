@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,9 +14,13 @@ import requests
 from rdkit import Chem
 from rdkit.Chem import AllChem
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score
-from sklearn.model_selection import cross_val_score, train_test_split
 
+from model_evaluation import (
+    classification_metrics,
+    cross_validation_splits,
+    evaluate_baselines,
+    train_test_split_indices,
+)
 from targets_config import (
     ACTIVITY_TYPES,
     HISTORY_PATH,
@@ -176,64 +181,114 @@ def build_feature_matrix(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, pd.D
     return np.vstack(fps), np.array(labels), pd.DataFrame(valid_rows).reset_index(drop=True)
 
 
-def train_and_evaluate(X: np.ndarray, y: np.ndarray) -> tuple[RandomForestClassifier, dict]:
-    if len(np.unique(y)) < 2:
-        raise ValueError("Need both active and inactive compounds to train.")
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=RANDOM_SEED, stratify=y
-    )
-
-    model = RandomForestClassifier(
-        n_estimators=500,
+def make_random_forest(n_estimators: int = 500) -> RandomForestClassifier:
+    return RandomForestClassifier(
+        n_estimators=n_estimators,
         max_depth=None,
         min_samples_leaf=2,
         class_weight="balanced",
         random_state=RANDOM_SEED,
         n_jobs=-1,
     )
+
+
+def train_and_evaluate(
+    X: np.ndarray,
+    y: np.ndarray,
+    smiles: Sequence[str] | None = None,
+    split_method: str = "random",
+    n_estimators: int = 500,
+) -> tuple[RandomForestClassifier, dict]:
+    """Train on a holdout split and cross-validate only within the training partition."""
+    labels = np.asarray(y, dtype=int)
+    if len(np.unique(labels)) < 2:
+        raise ValueError("Need both active and inactive compounds to train.")
+    if smiles is None:
+        if split_method != "random":
+            raise ValueError("SMILES are required for scaffold splitting.")
+        smiles = [""] * len(labels)
+    if len(smiles) != len(labels) or len(X) != len(labels):
+        raise ValueError("X, y, and smiles must contain the same number of compounds.")
+
+    train_indices, test_indices = train_test_split_indices(
+        smiles, labels, split_method=split_method, seed=RANDOM_SEED
+    )
+    X_train, X_test = X[train_indices], X[test_indices]
+    y_train, y_test = labels[train_indices], labels[test_indices]
+    train_smiles = [smiles[index] for index in train_indices]
+
+    model = make_random_forest(n_estimators)
     model.fit(X_train, y_train)
+    metrics = classification_metrics(y_test, model.predict_proba(X_test)[:, 1])
+    metrics["baselines"] = evaluate_baselines(
+        X_train, y_train, X_test, y_test, seed=RANDOM_SEED
+    )
 
-    y_prob = model.predict_proba(X_test)[:, 1]
-    y_pred = model.predict(X_test)
-    test_auc = float(roc_auc_score(y_test, y_prob))
+    folds = cross_validation_splits(
+        train_smiles, y_train, split_method=split_method, seed=RANDOM_SEED
+    )
+    cv_y_true = []
+    cv_probabilities = []
+    for fold_train, fold_validation in folds:
+        fold_model = make_random_forest(n_estimators)
+        fold_model.fit(X_train[fold_train], y_train[fold_train])
+        probabilities = fold_model.predict_proba(X_train[fold_validation])[:, 1]
+        cv_y_true.extend(y_train[fold_validation])
+        cv_probabilities.extend(probabilities)
 
-    min_class = min(int(y.sum()), int((y == 0).sum()))
-    n_splits = min(5, min_class)
-    if n_splits >= 2:
-        cv_auc = float(
-            cross_val_score(
-                RandomForestClassifier(
-                    n_estimators=500,
-                    max_depth=None,
-                    min_samples_leaf=2,
-                    class_weight="balanced",
-                    random_state=RANDOM_SEED,
-                    n_jobs=-1,
-                ),
-                X,
-                y,
-                cv=n_splits,
-                scoring="roc_auc",
-                n_jobs=1,
-            ).mean()
+    cv_metrics = (
+        classification_metrics(cv_y_true, cv_probabilities) if cv_y_true else metrics
+    )
+    metrics.update(
+        {
+            "cv_roc_auc": cv_metrics["roc_auc"],
+            "cv_pr_auc": cv_metrics["pr_auc"],
+            "cv_folds": len(folds),
+            "cv_split_method": split_method if folds else "holdout_fallback",
+            "split_method": split_method,
+            "train_size": len(y_train),
+            "test_size": len(y_test),
+            "n_compounds": len(labels),
+            "n_active": int(labels.sum()),
+            "n_inactive": int((labels == 0).sum()),
+        }
+    )
+    return model, metrics
+
+
+def evaluate_external_validation(
+    model: RandomForestClassifier,
+    external_path: str | Path,
+    development_df: pd.DataFrame,
+) -> dict:
+    """Evaluate a model on labeled, compound-disjoint external data."""
+    path = Path(external_path)
+    raw_df = pd.read_csv(path)
+    source = "cached" if "label" in raw_df.columns else "external"
+    clean_df = clean_activity_data(raw_df, source)
+    X_external, y_external, external_df = build_feature_matrix(clean_df)
+
+    def canonical_smiles(df: pd.DataFrame) -> set[str]:
+        return {
+            Chem.MolToSmiles(Chem.MolFromSmiles(value))
+            for value in df["canonical_smiles"]
+        }
+
+    overlap = canonical_smiles(development_df) & canonical_smiles(external_df)
+    if "molecule_chembl_id" in development_df and "molecule_chembl_id" in external_df:
+        development_ids = set(development_df["molecule_chembl_id"].dropna().astype(str))
+        external_ids = set(external_df["molecule_chembl_id"].dropna().astype(str))
+        overlap |= development_ids & external_ids
+    if overlap:
+        raise ValueError(
+            f"External validation contains {len(overlap)} compounds from the development dataset."
         )
-    else:
-        cv_auc = test_auc
 
-    return model, {
-        "roc_auc": test_auc,
-        "cv_roc_auc": cv_auc,
-        "confusion_matrix": confusion_matrix(y_test, y_pred).tolist(),
-        "classification_report": classification_report(
-            y_test, y_pred, target_names=["inactive", "active"], zero_division=0
-        ),
-        "train_size": len(y_train),
-        "test_size": len(y_test),
-        "n_compounds": len(y),
-        "n_active": int(y.sum()),
-        "n_inactive": int((y == 0).sum()),
-    }
+    metrics = classification_metrics(
+        y_external, model.predict_proba(X_external)[:, 1]
+    )
+    metrics["source_file"] = path.name
+    return metrics
 
 
 def predict_single(model: RandomForestClassifier, smiles: str) -> dict:
@@ -281,13 +336,37 @@ def save_model_bundle(
         "",
         f"Updated: {utc_now_iso()}",
         f"Data source: {data_source}",
+        f"Split method: {metrics['split_method']}",
         f"Compounds: {metrics['n_compounds']}  (active: {metrics['n_active']}, inactive: {metrics['n_inactive']})",
         f"Train: {metrics['train_size']}  |  Test: {metrics['test_size']}",
         f"Test ROC-AUC: {metrics['roc_auc']:.4f}",
+        f"Test PR-AUC:  {metrics['pr_auc']:.4f}",
         f"CV ROC-AUC:   {metrics['cv_roc_auc']:.4f}",
+        f"CV PR-AUC:    {metrics['cv_pr_auc']:.4f}",
+        f"CV method:    {metrics['cv_split_method']} ({metrics['cv_folds']} folds)",
         "",
-        metrics["classification_report"],
+        "Baselines (same holdout split):",
     ]
+    for name, baseline in metrics["baselines"].items():
+        lines.append(
+            f"  {name}: ROC-AUC={baseline['roc_auc']:.4f}, PR-AUC={baseline['pr_auc']:.4f}"
+        )
+    lines.extend(["", metrics["classification_report"]])
+
+    external = metrics.get("external_validation")
+    if external:
+        lines.extend(
+            [
+                "",
+                f"External validation: {external['source_file']}",
+                f"Compounds: {external['n_compounds']}  "
+                f"(active: {external['n_active']}, inactive: {external['n_inactive']})",
+                f"External ROC-AUC: {external['roc_auc']:.4f}",
+                f"External PR-AUC:  {external['pr_auc']:.4f}",
+                "",
+                external["classification_report"],
+            ]
+        )
     target.metrics_path.write_text("\n".join(lines))
 
 
@@ -319,8 +398,15 @@ def update_manifest(target: MentalHealthTarget, metrics: dict, data_source: str,
         "compounds": metrics["n_compounds"],
         "active": metrics["n_active"],
         "inactive": metrics["n_inactive"],
+        "split_method": metrics["split_method"],
+        "cv_split_method": metrics["cv_split_method"],
+        "cv_folds": metrics["cv_folds"],
         "test_roc_auc": round(metrics["roc_auc"], 4),
+        "test_pr_auc": round(metrics["pr_auc"], 4),
         "cv_roc_auc": round(metrics["cv_roc_auc"], 4),
+        "cv_pr_auc": round(metrics["cv_pr_auc"], 4),
+        "baselines": metrics["baselines"],
+        "external_validation": metrics.get("external_validation"),
         "new_compounds_added": new_compounds,
         "model_path": str(target.model_path),
         "cache_path": str(target.cache_path),

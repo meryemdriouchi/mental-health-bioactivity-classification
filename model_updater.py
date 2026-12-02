@@ -16,6 +16,7 @@ from mental_health_common import (
     cache_is_stale,
     clean_activity_data,
     count_new_compounds,
+    evaluate_external_validation,
     load_activity_data,
     load_previous_auc,
     save_model_bundle,
@@ -32,6 +33,8 @@ def train_one_target(
     force_refresh: bool = False,
     min_active: int = 10,
     min_inactive: int = 10,
+    split_method: str = "scaffold",
+    external_validation_path: str | Path | None = None,
 ) -> dict | None:
     print(f"\n{'=' * 60}")
     print(f"Condition: {target.condition}")
@@ -67,13 +70,37 @@ def train_one_target(
         return None
 
     previous_auc = load_previous_auc(target)
-    model, metrics = train_and_evaluate(X, y)
+    model, metrics = train_and_evaluate(
+        X,
+        y,
+        smiles=valid_df["canonical_smiles"].tolist(),
+        split_method=split_method,
+    )
+    if external_validation_path is not None:
+        metrics["external_validation"] = evaluate_external_validation(
+            model, external_validation_path, valid_df
+        )
 
     deploy = should_deploy_model(previous_auc, metrics)
     status = "deployed" if deploy else "rejected"
 
     print(f"  Test ROC-AUC: {metrics['roc_auc']:.4f}")
+    print(f"  Test PR-AUC:  {metrics['pr_auc']:.4f}")
     print(f"  CV ROC-AUC:   {metrics['cv_roc_auc']:.4f}")
+    print(f"  CV PR-AUC:    {metrics['cv_pr_auc']:.4f}")
+    if metrics["cv_split_method"] == "holdout_fallback":
+        print("  CV fallback:  scaffold CV unsupported; using holdout scores (0 folds)")
+    for name, baseline in metrics["baselines"].items():
+        print(
+            f"  Baseline {name}: ROC-AUC={baseline['roc_auc']:.4f}, "
+            f"PR-AUC={baseline['pr_auc']:.4f}"
+        )
+    if "external_validation" in metrics:
+        external = metrics["external_validation"]
+        print(
+            f"  External validation: ROC-AUC={external['roc_auc']:.4f}, "
+            f"PR-AUC={external['pr_auc']:.4f}"
+        )
     if previous_auc is not None:
         print(f"  Previous CV:  {previous_auc:.4f}")
 
@@ -89,10 +116,17 @@ def train_one_target(
         "target_key": target.key,
         "condition": target.condition,
         "data_source": source,
+        "split_method": split_method,
+        "cv_split_method": metrics["cv_split_method"],
+        "cv_folds": metrics["cv_folds"],
         "compounds": metrics["n_compounds"],
         "new_compounds": new_compounds,
         "roc_auc": metrics["roc_auc"],
+        "pr_auc": metrics["pr_auc"],
         "cv_roc_auc": metrics["cv_roc_auc"],
+        "cv_pr_auc": metrics["cv_pr_auc"],
+        "baselines": metrics["baselines"],
+        "external_validation": metrics.get("external_validation"),
         "previous_cv_roc_auc": previous_auc,
         "status": status,
     }
@@ -112,7 +146,11 @@ def needs_update(target: MentalHealthTarget, force: bool = False) -> bool:
     return cache_is_stale(target, REFRESH_INTERVAL_DAYS)
 
 
-def update_all_models(force: bool = False) -> dict[str, dict]:
+def update_all_models(
+    force: bool = False,
+    split_method: str = "scaffold",
+    external_validation_dir: str | Path | None = None,
+) -> dict[str, dict]:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     targets = all_targets()
     results: dict[str, dict] = {}
@@ -124,10 +162,19 @@ def update_all_models(force: bool = False) -> dict[str, dict]:
             print(f"\n[skip] {target.condition} — cache is fresh, model exists")
             continue
 
+        external_path = None
+        if external_validation_dir is not None:
+            external_path = Path(external_validation_dir) / f"{target.key}_external.csv"
+            if not external_path.is_file():
+                print(f"  ERROR updating {target.key}: missing {external_path}")
+                continue
+
         try:
             metrics = train_one_target(
                 target,
                 force_refresh=force or cache_is_stale(target, REFRESH_INTERVAL_DAYS),
+                split_method=split_method,
+                external_validation_path=external_path,
             )
             if metrics:
                 results[target.key] = metrics
@@ -146,6 +193,7 @@ def update_all_models(force: bool = False) -> dict[str, dict]:
             m = results[target.key]
             lines.append(
                 f"{target.condition:30s}  CV-AUC={m['cv_roc_auc']:.3f}  "
+                f"CV-PR-AUC={m['cv_pr_auc']:.3f}  split={m['split_method']}  "
                 f"compounds={m['n_compounds']}  new={m['new_compounds']}  [{m['status']}]"
             )
         elif target.model_path.exists():

@@ -13,7 +13,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
+from model_evaluation import SPLIT_METHODS
 from model_updater import update_all_models
 from targets_config import MANIFEST_PATH, REFRESH_INTERVAL_DAYS, all_targets
 from mental_health_common import cache_is_stale
@@ -44,6 +46,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Auto-update mental health ML models")
     parser.add_argument("--force", action="store_true", help="Force ChEMBL download and retrain")
     parser.add_argument("--status", action="store_true", help="Show update status only")
+    parser.add_argument(
+        "--split", choices=SPLIT_METHODS, default="scaffold", help="Holdout and CV splitting method"
+    )
+    parser.add_argument(
+        "--external-validation-dir",
+        type=Path,
+        help="Directory containing <target_key>_external.csv for every target",
+    )
     args = parser.parse_args()
 
     if args.status:
@@ -57,7 +67,11 @@ def main() -> None:
     else:
         print(f"Mode: SMART — only updating targets older than {REFRESH_INTERVAL_DAYS} days")
 
-    results = update_all_models(force=args.force)
+    results = update_all_models(
+        force=args.force,
+        split_method=args.split,
+        external_validation_dir=args.external_validation_dir,
+    )
 
     if not results and not args.force:
         print("\nAll models are up to date. Use --force to retrain anyway.")
